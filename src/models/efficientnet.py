@@ -2,13 +2,14 @@
 EfficientNet model loading and inference for album cover feature extraction.
 """
 
+import threading
 import torch
 import torch.nn as nn
 import torchvision.transforms as transforms
 from efficientnet_pytorch import EfficientNet
 import numpy as np
 from PIL import Image
-from typing import Optional, Tuple
+from typing import Optional
 from loguru import logger
 
 
@@ -21,6 +22,7 @@ class AlbumFeatureExtractor:
         self.device = self._get_device(device)
         self.transform = self._create_transform()
         self.is_loaded = False
+        self._infer_lock = threading.Lock()
         
     def _get_device(self, device_preference: str) -> torch.device:
         if device_preference == 'auto':
@@ -49,7 +51,7 @@ class AlbumFeatureExtractor:
             logger.info(f"Loading {self.model_name} model...")
             self.model = EfficientNet.from_pretrained(self.model_name)
             
-            # Estrae direttamente il feature vector da 1280 dimensioni senza layer casuali
+            # Extract the 1280-dimensional feature vector directly without random layers
             self.model._fc = nn.Identity()
             self.model.eval()
             self.model.to(self.device)
@@ -73,7 +75,7 @@ class AlbumFeatureExtractor:
             return None
         
         try:
-            # Converte in RGB solo se l'input è dichiarato BGR (es. OpenCV)
+            # Convert to RGB only if input is marked as BGR (e.g., OpenCV frames)
             if is_bgr:
                 image_rgb = image[:, :, ::-1]
             else:
@@ -82,11 +84,11 @@ class AlbumFeatureExtractor:
             pil_image = Image.fromarray(image_rgb)
             input_tensor = self.transform(pil_image).unsqueeze(0).to(self.device)
             
-            with torch.no_grad():
+            with self._infer_lock, torch.no_grad():
                 features = self.model(input_tensor)
                 features_np = features.cpu().numpy().flatten().astype(np.float32)
                 
-                # Normalizzazione L2 dell'embedding
+                # L2-normalize the embedding
                 norm = np.linalg.norm(features_np)
                 if norm > 0:
                     features_np = features_np / norm

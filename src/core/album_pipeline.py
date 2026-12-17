@@ -18,6 +18,7 @@ try:
     from .database import VectorDatabase
     from ..models.efficientnet import AlbumFeatureExtractor
     from ..utils.image_processing import preprocess_for_model
+    from ..utils.paths import COVERS_DIR, EMBEDDINGS_DIR
 except ImportError:
     # Fallback to absolute imports (when used directly)
     import sys
@@ -29,6 +30,7 @@ except ImportError:
     from core.database import VectorDatabase
     from models.efficientnet import AlbumFeatureExtractor
     from utils.image_processing import preprocess_for_model
+    from utils.paths import COVERS_DIR, EMBEDDINGS_DIR
 
 
 class AlbumDataPipeline:
@@ -37,7 +39,7 @@ class AlbumDataPipeline:
     def __init__(self, 
                  discogs_key: str,
                  discogs_secret: str,
-                 db_path: str = "data/embeddings"):
+                 db_path: str = str(EMBEDDINGS_DIR)):
         """
         Initialize album data pipeline.
         
@@ -82,37 +84,6 @@ class AlbumDataPipeline:
             logger.error(f"Error initializing album pipeline: {e}")
             return False
     
-    """
-    def download_album_cover(self, image_url: str) -> Optional[np.ndarray]:
-
-        try:
-            if not image_url:
-                logger.warning("No image URL provided")
-                return None
-            
-            # Download image
-            response = requests.get(image_url, timeout=10)
-            response.raise_for_status()
-            
-            # Convert to PIL Image
-            image = Image.open(io.BytesIO(response.content))
-            
-            # Convert to RGB if necessary
-            if image.mode != 'RGB':
-                image = image.convert('RGB')
-            
-            # Convert to numpy array
-            image_array = np.array(image)
-            
-            logger.debug(f"Downloaded album cover: {image_array.shape}")
-            return image_array
-            
-        except Exception as e:
-            logger.error(f"Error downloading album cover from {image_url}: {e}")
-            return None
-    """
-
-
     def download_album_cover(self, image_url: str) -> Optional[np.ndarray]:
         """
         Download album cover image from URL.
@@ -122,7 +93,7 @@ class AlbumDataPipeline:
                 logger.warning("No image URL provided")
                 return None
             
-            # Headers specifici per il CDN delle immagini di Discogs (i.discogs.com)
+            # Headers tailored for Discogs image CDN (i.discogs.com)
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
@@ -133,7 +104,7 @@ class AlbumDataPipeline:
             response = requests.get(image_url, headers=headers, timeout=15)
             response.raise_for_status()
             
-            # Conversione in PIL Image e RGB
+            # Convert to PIL Image and RGB
             image = Image.open(io.BytesIO(response.content))
             if image.mode != 'RGB':
                 image = image.convert('RGB')
@@ -145,6 +116,31 @@ class AlbumDataPipeline:
         except Exception as e:
             logger.error(f"Error downloading album cover from {image_url}: {e}")
             return None
+    
+    def process_release_id(self, release_id: str) -> List[Dict[str, Any]]:
+        """
+        Index a single Discogs release by its numeric ID.
+        
+        Args:
+            release_id: Discogs release ID (e.g. 249504)
+            
+        Returns:
+            List[Dict[str, Any]]: List with the processed album (empty on error)
+        """
+        if not self.is_initialized:
+            logger.error("Pipeline not initialized")
+            return []
+        
+        details = self.discogs_client.get_album_details(str(release_id))
+        if not details:
+            logger.warning(f"Release {release_id} not found on Discogs")
+            return []
+        
+        # Tracklist is a list of dicts, which is not supported by ChromaDB metadata
+        details.pop('tracklist', None)
+        
+        processed = self._process_single_album(details)
+        return [processed] if processed else []
     
     def process_album(self, album_query: str) -> List[Dict[str, Any]]:
         """
@@ -203,10 +199,15 @@ class AlbumDataPipeline:
                 logger.error("Album missing ID")
                 return None
             
-            # Check if album already exists in database
-            existing_count = self.database.get_album_count()
-            if existing_count > 0:
-                pass
+            # If the album is already indexed, skip downloading and recomputing
+            if self.database.album_exists(str(album_id)):
+                logger.info(f"Album {album_id} already exists in database, skipping")
+                return {
+                    'album_id': album_id,
+                    'metadata': album_data,
+                    'stored_in_db': True,
+                    'already_present': True
+                }
             
             # Download album cover
             image_url = album_data.get('image_url')
@@ -219,16 +220,15 @@ class AlbumDataPipeline:
                 logger.warning(f"Failed to download cover for album {album_id}")
                 return None
             
-            # --- NOVITÀ: Salva la copertina sul disco locale ---
-            covers_dir = "data/covers"
-            os.makedirs(covers_dir, exist_ok=True)
-            local_cover_path = os.path.join(covers_dir, f"{album_id}.jpg")
+            # --- Save cover locally (absolute path) ---
+            os.makedirs(COVERS_DIR, exist_ok=True)
+            local_cover_file = COVERS_DIR / f"{album_id}.jpg"
             
-            # Salva l'array RGB come JPEG
-            Image.fromarray(album_image).save(local_cover_path, quality=90)
+            # Save RGB array as JPEG
+            Image.fromarray(album_image).save(str(local_cover_file), quality=90)
             
-            # Aggiungi il path locale ai metadati per ChromaDB
-            album_data['local_cover_path'] = local_cover_path
+            # Keep a project-relative path in metadata for portability
+            album_data['local_cover_path'] = f"data/covers/{album_id}.jpg"
             # ----------------------------------------------------
             
             # Preprocess image for model
@@ -238,7 +238,7 @@ class AlbumDataPipeline:
                 enhance=True
             )
             
-            # Extract features specificando is_bgr=False (l'immagine scaricata è RGB)
+            # Extract features specifying is_bgr=False (downloaded image is RGB)
             features = self.feature_extractor.extract_features(preprocessed_image, is_bgr=False)
             if features is None:
                 logger.error(f"Failed to extract features for album {album_id}")
@@ -271,12 +271,12 @@ class AlbumDataPipeline:
 
     def sync_user_collection(self, username: str, max_albums: Optional[int] = None) -> Dict[str, Any]:
         """
-        Scarica, processa e indicizza in modo incrementale la collezione Discogs.
+        Incrementally download, process, and index a Discogs user's collection.
         """
         import time
         if not self.is_initialized:
             logger.error("Pipeline not initialized")
-            return {"error": "Pipeline non inizializzata"}
+            return {"error": "Pipeline not initialized"}
             
         stats = {
             "total_found": 0,
@@ -285,7 +285,7 @@ class AlbumDataPipeline:
             "errors": 0
         }
         
-        logger.info(f"Avvio sincronizzazione incrementale per: {username}")
+        logger.info(f"Starting incremental sync for: {username}")
         page = 1
         
         while True:
@@ -310,13 +310,13 @@ class AlbumDataPipeline:
                 artists = ", ".join([a.get('name', '') for a in basic_info.get('artists', [])])
                 title = basic_info.get('title', 'Unknown Title')
                 
-                # CONTROLLO INCREMENTALE: se l'album c'è già, saltalo subito!
+                # INCREMENTAL CHECK: skip immediately if album is already in the DB
                 if self.database.album_exists(release_id):
                     stats["skipped"] += 1
-                    logger.debug(f"[GIÀ PRESENTE] Saltato: {artists} - {title}")
+                    logger.debug(f"[ALREADY PRESENT] Skipped: {artists} - {title}")
                     continue
                 
-                # Se è un disco nuovo, procedi con download ed embedding
+                # New record: proceed with cover download and embedding extraction
                 cover_image = basic_info.get('cover_image') or basic_info.get('thumb')
                 album_data = {
                     'id': release_id,
@@ -332,21 +332,21 @@ class AlbumDataPipeline:
                     res = self._process_single_album(album_data)
                     if res and res.get('stored_in_db'):
                         stats["imported"] += 1
-                        logger.info(f"[{stats['imported']} NUOVO] Indicizzato: {artists} - {title}")
+                        logger.info(f"[{stats['imported']} NEW] Indexed: {artists} - {title}")
                     else:
                         stats["errors"] += 1
                 except Exception as e:
-                    logger.error(f"Errore su {artists} - {title}: {e}")
+                    logger.error(f"Error processing {artists} - {title}: {e}")
                     stats["errors"] += 1
                 
-                # Pausa solo per i download effettivi (rate limit)
+                # Sleep only after actual downloads (rate limiting)
                 time.sleep(1.0)
             
             if page >= pages_total:
                 break
             page += 1
             
-        logger.info(f"Sincronizzazione completata! Nuovi importati: {stats['imported']}, Già presenti: {stats['skipped']}")
+        logger.info(f"Sync completed! Newly imported: {stats['imported']}, Already present: {stats['skipped']}")
         return stats
     
     def search_similar_albums(self, 
@@ -361,7 +361,7 @@ class AlbumDataPipeline:
                 enhance=True
             )
             
-            # is_bgr=True perché il frame dalla webcam OpenCV è in formato BGR
+            # is_bgr=True because OpenCV webcam frames are in BGR format
             features = self.feature_extractor.extract_features(preprocessed, is_bgr=True)
             if features is None:
                 return []
@@ -475,7 +475,7 @@ class AlbumDataPipeline:
             
             final_count = self.database.get_album_count()
             
-            logger.info(f"Database build completed:")
+            logger.info("Database build completed:")
             logger.info(f"  Total albums in database: {final_count}")
             logger.info(f"  Albums processed: {stats['albums_processed']}")
             logger.info(f"  Albums stored: {stats['albums_stored']}")

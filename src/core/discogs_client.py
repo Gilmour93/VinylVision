@@ -228,17 +228,17 @@ class DiscogsClient:
     
     def get_user_collection(self, username: str, page: int = 1, per_page: int = 50) -> Optional[Dict[str, Any]]:
         """
-        Recupera gli album dalla collezione di un utente Discogs.
+        Fetch albums from a Discogs user's collection.
         
         Args:
-            username: Nome utente su Discogs
-            page: Numero di pagina per la paginazione
-            per_page: Numero di elementi per pagina (max 100)
+            username: Discogs username
+            page: Page number for pagination
+            per_page: Number of items per page (max 100)
             
         Returns:
-            Dati grezzi della collezione da Discogs
+            Raw collection data from Discogs
         """
-        # Verifica la presenza della sessione o dei parametri base
+        # Check for an existing session or fall back to base parameters
         session = getattr(self, 'session', requests)
         base_url = getattr(self, 'base_url', 'https://api.discogs.com')
         
@@ -250,7 +250,7 @@ class DiscogsClient:
             'sort_order': 'desc'
         }
         
-        # Recupera headers o costruisce quelli con consumer key/secret
+        # Retrieve headers or build them using consumer key/secret
         if hasattr(self, '_get_headers') and callable(self._get_headers):
             headers = self._get_headers()
         else:
@@ -266,5 +266,5 @@ class DiscogsClient:
             response.raise_for_status()
             return response.json()
         except Exception as e:
-            logger.error(f"Errore durante il recupero della collezione per l'utente '{username}': {e}")
+            logger.error(f"Error fetching collection for user '{username}': {e}")
             return None

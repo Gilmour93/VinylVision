@@ -8,6 +8,7 @@ DISCOGS_CONFIG = {
     "consumer_key": "your_consumer_key_here",
     "consumer_secret": "your_consumer_secret_here",
     "user_token": "your_user_token_here",  # Optional: for authenticated requests
+    "username": "your_discogs_username_here",  # Discogs username for collection sync
     "user_agent": "VinylVision/1.0 +https://github.com/pmoneynz/VinylVision"
 }
 
@@ -28,11 +29,13 @@ MODEL_CONFIG = {
 }
 
 # Vector Database Configuration
+# NOTE: effective defaults are defined in src/core/database.py and album_pipeline.py
+# (data/embeddings, collection "album_embeddings", 1280-dim embeddings).
 DATABASE_CONFIG = {
-    "db_path": "data/embeddings/vinyl_db",
-    "collection_name": "album_covers",
-    "embedding_dimension": 512,
-    "similarity_threshold": 0.75
+    "db_path": "data/embeddings",
+    "collection_name": "album_embeddings",
+    "embedding_dimension": 1280,
+    "similarity_threshold": 0.70
 }
 
 # Camera Configuration
@@ -91,4 +94,10 @@ SCREENSAVER_CONFIG = {
     "enabled": True,
     "idle_timeout_sec": 120,       
     "slideshow_interval_sec": 30,  
+}
+
+# Audio & Silence Detection Configuration
+AUDIO_CONFIG = {
+    "silence_rms_threshold": 0.015,  # Increase if mic/room noise floor prevents silence detection
+    "silence_timeout_sec": 5.0,      # Seconds of silence before stopping lyrics & starting standby timer
 }

@@ -130,22 +130,22 @@ def enhance_contrast(image: np.ndarray, alpha: float = 1.2, beta: int = 10) -> n
         return image
 
 def order_points(pts: np.ndarray) -> np.ndarray:
-    """Ordina 4 punti in sequenza: top-left, top-right, bottom-right, bottom-left."""
+    """Order 4 points as: top-left, top-right, bottom-right, bottom-left."""
     rect = np.zeros((4, 2), dtype="float32")
     s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]  # top-left ha la somma x+y minima
-    rect[2] = pts[np.argmax(s)]  # bottom-right ha la somma x+y massima
+    rect[0] = pts[np.argmin(s)]  # top-left has the smallest x+y sum
+    rect[2] = pts[np.argmax(s)]  # bottom-right has the largest x+y sum
 
     diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)]  # top-right ha la diff y-x minima
-    rect[3] = pts[np.argmax(diff)]  # bottom-left ha la diff y-x massima
+    rect[1] = pts[np.argmin(diff)]  # top-right has the smallest y-x difference
+    rect[3] = pts[np.argmax(diff)]  # bottom-left has the largest y-x difference
     return rect
 
 
 def four_point_transform(image: np.ndarray, pts: np.ndarray, target_dim: int = 500) -> Optional[np.ndarray]:
     """
-    Raddrizza prospetticamente un quadrilatero trasformandolo in un quadrato perfetto (1:1).
-    Risolve il problema della telecamera angolata o posizionata più in basso.
+    Apply a perspective warp to rectify a quadrilateral into a 1:1 square.
+    Compensates for angled or low-mounted cameras.
     """
     try:
         rect = order_points(pts)
@@ -156,27 +156,27 @@ def four_point_transform(image: np.ndarray, pts: np.ndarray, target_dim: int = 5
             [0, target_dim - 1]
         ], dtype="float32")
 
-        # Calcola la matrice di trasformazione prospettica e applicala
+        # Compute and apply the perspective transform matrix
         M = cv2.getPerspectiveTransform(rect, dst)
         warped = cv2.warpPerspective(image, M, (target_dim, target_dim))
         return warped
     except Exception as e:
-        logger.error(f"Errore warp prospettico: {e}")
+        logger.error(f"Perspective warp error: {e}")
         return None
 
 def find_vinyl_quadrilateral(frame: np.ndarray, min_area_ratio: float = 0.05) -> Optional[np.ndarray]:
     """
-    Rileva il quadrilatero del vinile anche con prospettiva dal basso.
+    Detect the vinyl sleeve quadrilateral even under low-angle perspective.
     """
     try:
         h, w = frame.shape[:2]
         total_area = h * w
         
-        # Preprocessing: scala di grigi e blur
+        # Preprocessing: grayscale and bilateral blur
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         blurred = cv2.bilateralFilter(gray, 9, 75, 75)
         
-        # Rilevamento bordi combinato (Canny + Morfologia)
+        # Combined edge detection (Canny + morphological closing)
         edged = cv2.Canny(blurred, 30, 120)
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         closed = cv2.morphologyEx(edged, cv2.MORPH_CLOSE, kernel)
@@ -193,7 +193,7 @@ def find_vinyl_quadrilateral(frame: np.ndarray, min_area_ratio: float = 0.05) ->
                 continue
                 
             peri = cv2.arcLength(c, True)
-            # Tolleranza del poligono al 4% del perimetro
+            # Polygon approximation tolerance at 4% of perimeter
             approx = cv2.approxPolyDP(c, 0.04 * peri, True)
             
             if len(approx) == 4 and cv2.isContourConvex(approx):
@@ -202,7 +202,7 @@ def find_vinyl_quadrilateral(frame: np.ndarray, min_area_ratio: float = 0.05) ->
                 
         return None
     except Exception as e:
-        logger.error(f"Errore auto-detection: {e}")
+        logger.error(f"Auto-detection error: {e}")
         return None
 
 

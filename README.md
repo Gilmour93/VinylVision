@@ -83,12 +83,16 @@ cp config/config.example.py config/config.py
 ### 3. Discogs API Setup
 
 1. Create a [Discogs developer account](https://www.discogs.com/developers/)
-2. Register your application to get Consumer Key and Secret
-3. Add credentials to `config/config.py`, modifying:
+2. Register your application to get Consumer Key and Secret (and, optionally, a personal user token)
+3. Add credentials to `config/config.py`, inside the `DISCOGS_CONFIG` dictionary:
+```python
+DISCOGS_CONFIG = {
+    "consumer_key": "YOUR_DISCOGS_CONSUMER_KEY",
+    "consumer_secret": "YOUR_DISCOGS_CONSUMER_SECRET",
+    "user_token": "YOUR_OPTIONAL_USER_TOKEN",
+}
 ```
-DISCOGS_KEY = "YOUR_DISCOGS_CONSUMER_KEY"
-DISCOGS_SECRET = "YOUR_DISCOGS_CONSUMER_SECRET"
-```
+Alternatively, set the environment variables `DISCOGS_CONSUMER_KEY`, `DISCOGS_CONSUMER_SECRET` and `DISCOGS_USER_TOKEN` (they override the file).
 
 ## 🚀 Usage
 
@@ -113,10 +117,13 @@ DISCOGS_SECRET = "YOUR_DISCOGS_CONSUMER_SECRET"
       # Add a single album manually
       python src/add_album.py --id <DISCOGS_RELEASE_ID>
       ```
-   * Add a single album manually: If you only want to index a specific record without syncing the whole collection, use src/add_album.py with its Discogs Release ID (found in the album's Discogs web URL, e.g., discogs.com/release/249504):
+    * Add a single album manually: If you only want to index a specific record without syncing the whole collection, use src/add_album.py with its Discogs Release ID (found in the album's Discogs web URL, e.g., discogs.com/release/249504) or with a text search:
       ```bash
       # Ingest a single release via Discogs ID
       python src/add_album.py --id <DISCOGS_RELEASE_ID>
+
+      # Or search by text
+      python src/add_album.py "Pink Floyd Dark Side of the Moon"
       ```
    **Note**: The visual cover recognition works exclusively with albums indexed in your local database. Make sure to sync your collection or add individual releases before scanning!
 
@@ -142,8 +149,7 @@ VinylVision/
 │   │   ├── audio_engine.py      # Shazam recognition, offset sync & 7-line lyrics
 │   │   ├── camera.py            # Low-latency camera capture thread
 │   │   ├── database.py          # Vector store operations
-│   │   ├── discogs_client.py    # Discogs API client & marketplace stats
-│   │   └── vision.py            # EfficientNet inference & embedding matching
+│   │   └── discogs_client.py    # Discogs API client & marketplace stats
 │   ├── models/
 │   │   └── efficientnet.py      # Feature extraction architecture
 │   ├── ui/

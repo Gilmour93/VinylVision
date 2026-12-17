@@ -5,13 +5,14 @@ Real-time vinyl record album cover recognition powered by computer vision.
 """
 
 import sys
-import os
 from pathlib import Path
 from loguru import logger
 
 # Add src directory to path for imports
 current_dir = Path(__file__).parent
 sys.path.insert(0, str(current_dir))
+
+from utils.paths import LOGS_DIR  # noqa: E402
 
 try:
     from ui.kiosk_window import KioskVinylVisionWindow
@@ -23,8 +24,15 @@ except ImportError as e:
 
 def main():
     """Main application entry point."""
-    # Configure logging
-    logger.add("logs/vinylvision.log", rotation="10 MB", level="INFO")
+    # Configure rotating log file (max 2 MB per file, keep 3 compressed backups)
+    logger.add(
+        str(LOGS_DIR / "vinylvision.log"),
+        rotation="2 MB",
+        retention=3,
+        compression="zip",
+        encoding="utf-8",
+        level="INFO",
+    )
     logger.info("Starting VinylVision application")
     
     try:

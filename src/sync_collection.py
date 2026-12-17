@@ -3,17 +3,22 @@ from utils.config import load_config
 from core.album_pipeline import AlbumDataPipeline
 
 def main():
-    if len(sys.argv) < 2:
+    config = load_config()
+
+    if len(sys.argv) >= 2:
+        username = sys.argv[1]
+        max_albums = int(sys.argv[2]) if len(sys.argv) > 2 else None
+    elif config.discogs.username:
+        username = config.discogs.username
+        max_albums = None
+    else:
         print("\n[USAGE]: python .\\src\\sync_collection.py <YOUR_DISCOGS_USERNAME> [ALBUM_LIMIT]")
+        print("Or set DISCOGS_CONFIG['username'] in config/config.py.")
         print("Example (all collection): python .\\src\\sync_collection.py my_username")
         print("Example (first 10 albums): python .\\src\\sync_collection.py my_username 10\n")
         return
 
-    username = sys.argv[1]
-    max_albums = int(sys.argv[2]) if len(sys.argv) > 2 else None
-
     print(f"--> Initializing synchronization for '{username}'...")
-    config = load_config()
 
     pipeline = AlbumDataPipeline(
         discogs_key=config.discogs.consumer_key,

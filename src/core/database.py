@@ -5,7 +5,7 @@ Uses ChromaDB for efficient similarity search.
 """
 
 import os
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any
 import chromadb
 from chromadb.config import Settings
 from loguru import logger
@@ -25,6 +25,8 @@ class VectorDatabase:
         self.db_path = db_path
         self.client = None
         self.collection = None
+        # Collection distance space ('l2' by default in ChromaDB, or 'cosine'/'ip')
+        self.space = "l2"
         
     def initialize(self) -> bool:
         """
@@ -52,6 +54,8 @@ class VectorDatabase:
                 metadata={"description": "VinylVision album cover embeddings"}
             )
             
+            self.space = (self.collection.metadata or {}).get("hnsw:space", "l2")
+            
             logger.info(f"Vector database initialized at {self.db_path}")
             return True
             
@@ -68,7 +72,7 @@ class VectorDatabase:
                 logger.error("Database not initialized")
                 return False
             
-            # Normalizza il vettore prima di salvarlo nel DB
+            # Normalize vector before storing in DB
             norm = np.linalg.norm(embedding)
             if norm > 0:
                 embedding_list = (embedding / norm).tolist()
@@ -155,7 +159,7 @@ class VectorDatabase:
         return clean_meta
 
     def album_exists(self, album_id: str) -> bool:
-        """Verifica se un album è già presente nel database."""
+        """Check whether an album already exists in the database."""
         try:
             if self.collection is None:
                 return False
@@ -164,6 +168,21 @@ class VectorDatabase:
         except Exception:
             return False
     
+    def distance_to_similarity(self, distance: float) -> float:
+        """
+        Convert the distance returned by ChromaDB into cosine similarity in [0, 1].
+        
+        Embeddings are L2-normalized, so:
+        - 'l2' space (default, squared distance): d = 2 * (1 - cos)  ->  cos = 1 - d / 2
+        - 'cosine' space: d = 1 - cos                                ->  cos = 1 - d
+        - 'ip' space: d = 1 - dot                                    ->  cos = 1 - d
+        """
+        if self.space == "l2":
+            similarity = 1.0 - distance / 2.0
+        else:
+            similarity = 1.0 - distance
+        return max(0.0, min(1.0, similarity))
+
     def search_similar(self, 
                       query_embedding: np.ndarray,
                       n_results: int = 5,
@@ -174,7 +193,7 @@ class VectorDatabase:
                 logger.error("Database not initialized")
                 return []
             
-            # Normalizza il vettore di query (L2 norm) per renderlo comparabile
+            # Normalize query vector (L2 norm) so it is comparable
             norm = np.linalg.norm(query_embedding)
             if norm > 0:
                 query_norm = (query_embedding / norm).tolist()
@@ -191,13 +210,9 @@ class VectorDatabase:
                 for i, album_id in enumerate(results['ids'][0]):
                     raw_distance = results['distances'][0][i]
                     
-                    # Con 'cosine' in ChromaDB: distance = 1 - cosine_similarity
-                    # Quindi similarity = 1 - distance
-                    # Con L2: calcoliamo una somiglianza percentuale normalizzata
-                    similarity = max(0.0, 1.0 - raw_distance)
+                    similarity = self.distance_to_similarity(raw_distance)
                     
-                    # LOG DI DIAGNOSTICA: vedi cosa rileva la webcam in tempo reale
-                    logger.info(f"Match candidato ID: {album_id} | Distanza grezza: {raw_distance:.4f} | Somiglianza calcolata: {similarity:.2%}")
+                    logger.debug(f"Candidate match ID: {album_id} | Raw distance: {raw_distance:.4f} | Cosine similarity: {similarity:.2%}")
                     
                     if similarity >= confidence_threshold:
                         album_data = {

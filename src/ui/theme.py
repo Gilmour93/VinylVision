@@ -11,39 +11,39 @@ from PIL import ImageFont
 # ==========================================
 class Colors:
     # Surfaces & Backdrops
-    BG_ROOT         = "#0B0B0E"  # Nero profondo OLED
-    BG_CARD         = "#141419"  # Superficie card primaria
-    BG_CARD_ALT     = "#1A1A22"  # Riquadri interni (Pressing / Format)
-    BG_DARK_BOX     = "#101015"  # Box Discogs Marketplace
-    BG_OVERLAY      = "#070709"  # Sfondo Screensaver / Standby
-    BG_CANVAS_EMPTY = "#0E0E12"  # Placeholder copertina vuota
+    BG_ROOT         = "#0B0B0E"  # Deep OLED black
+    BG_CARD         = "#141419"  # Primary card surface
+    BG_CARD_ALT     = "#1A1A22"  # Inner boxes (Pressing / Format)
+    BG_DARK_BOX     = "#101015"  # Discogs Marketplace box
+    BG_OVERLAY      = "#070709"  # Screensaver / Standby background
+    BG_CANVAS_EMPTY = "#0E0E12"  # Empty cover placeholder
 
     # Hi-Fi Accents
-    ACCENT_PRIMARY  = "#00C0FF"  # Cyan Hi-Fi (Artista, Indicatori primari, Focus)
-    ACCENT_SUCCESS  = "#00E676"  # Verde Smeraldo (Logo, Active state)
-    ACCENT_WARNING  = "#FFB300"  # Ambra Calda (Stelle Rating Discogs)
-    ACCENT_DANGER   = "#FF4555"  # Rosso Corallo (Standby)
-    ACCENT_DISCOGS  = "#FF8A00"  # Arancio Discogs Marketplace
+    ACCENT_PRIMARY  = "#00C0FF"  # Hi-Fi Cyan (Artist, primary indicators, focus)
+    ACCENT_SUCCESS  = "#00E676"  # Emerald Green (Logo, active state)
+    ACCENT_WARNING  = "#FFB300"  # Warm Amber (Discogs rating stars)
+    ACCENT_DANGER   = "#FF4555"  # Coral Red (Standby)
+    ACCENT_DISCOGS  = "#FF8A00"  # Discogs Marketplace orange
 
     # Standard Typography & Neutrals
-    TEXT_PRIMARY    = "#F4F4F8"  # Titoli album, valori in evidenza (Bianco caldo)
-    TEXT_SECONDARY  = "#D0D0DC"  # Testi secondari e valori tabelle
-    TEXT_MUTED      = "#828294"  # Label descrittive, Have/Want, Metadati, Prezzi
-    TEXT_DIM        = "#4E4E5E"  # Note a fondo pagina, hint touch
-    TEXT_CAPTION    = "#656578"  # Etichette sezioni in maiuscolo
+    TEXT_PRIMARY    = "#F4F4F8"  # Album titles, highlighted values (Warm white)
+    TEXT_SECONDARY  = "#D0D0DC"  # Secondary text and table values
+    TEXT_MUTED      = "#828294"  # Descriptive labels, Have/Want, metadata, prices
+    TEXT_DIM        = "#4E4E5E"  # Footer notes, touch hints
+    TEXT_CAPTION    = "#656578"  # Uppercase section headers
 
     # Synchronized Lyrics Focus Hierarchy (Progressive Fade Scale)
-    LYRICS_ACTIVE   = "#FFFFFF"  # Riga attiva cantata al momento (Focus 100%)
-    LYRICS_NEAR     = "#9C9CB0"  # Righe a distanza ±1 (65% opacità percepita)
-    LYRICS_FAR      = "#5E5E70"  # Righe a distanza ±2 (40% opacità percepita)
-    LYRICS_DISTANT  = "#343440"  # Righe a distanza ±3 (20% opacità percepita)
-    LYRICS_TRACK    = "#00C0FF"  # Titolo brano in riproduzione (Shazam Track)
+    LYRICS_ACTIVE   = "#FFFFFF"  # Active singing line (100% focus)
+    LYRICS_NEAR     = "#9C9CB0"  # Lines at distance ±1 (65% perceived opacity)
+    LYRICS_FAR      = "#5E5E70"  # Lines at distance ±2 (40% perceived opacity)
+    LYRICS_DISTANT  = "#343440"  # Lines at distance ±3 (20% perceived opacity)
+    LYRICS_TRACK    = "#00C0FF"  # Currently playing track title (Shazam Track)
 
     # Audio Spectrum & Borders
-    SPECTRUM_BAR    = "#00A8E8"  # Barre visualizzatore audio FFT
-    SPECTRUM_PEAK   = "#00E676"  # Picco massimo visualizzatore FFT
-    BORDER_SUBTLE   = "#22222C"  # Bordi card e divisori orizzontali
-    BORDER_FOCUS    = "#323242"  # Bordi hover, canvas vuoti, slider track
+    SPECTRUM_BAR    = "#00A8E8"  # FFT audio visualizer bars
+    SPECTRUM_PEAK   = "#00E676"  # FFT audio visualizer peak
+    BORDER_SUBTLE   = "#22222C"  # Card borders and horizontal dividers
+    BORDER_FOCUS    = "#323242"  # Hover borders, empty canvases, slider track
 
 
 # ==========================================
@@ -71,11 +71,11 @@ class Fonts:
     SETTINGS_DETAIL    = (FAMILY_MAIN, 9)
 
     # Synchronized Lyrics Engine (7-Line Centered Hierarchy)
-    LYRICS_TRACK_TITLE = (FAMILY_MAIN, 14, "bold")  # Ingrandito (Punto 4)
-    LYRICS_LINE_ACTIVE = (FAMILY_MAIN, 14, "bold")  # Riga cantata ora
-    LYRICS_LINE_NEAR   = (FAMILY_MAIN, 12)          # ±1 verso
-    LYRICS_LINE_FAR    = (FAMILY_MAIN, 10)          # ±2 versi
-    LYRICS_LINE_DIST   = (FAMILY_MAIN, 9)           # ±3 versi
+    LYRICS_TRACK_TITLE = (FAMILY_MAIN, 16, "bold")  # Prominent track title header
+    LYRICS_LINE_ACTIVE = (FAMILY_MAIN, 14, "bold")  # Currently singing line
+    LYRICS_LINE_NEAR   = (FAMILY_MAIN, 12)          # ±1 line
+    LYRICS_LINE_FAR    = (FAMILY_MAIN, 10)          # ±2 lines
+    LYRICS_LINE_DIST   = (FAMILY_MAIN, 9)           # ±3 lines
 
     # Screensaver & Standby Slideshow
     SCREENSAVER_TITLE  = (FAMILY_MAIN, 28, "bold")

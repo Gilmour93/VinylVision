@@ -5,25 +5,24 @@ Fully integrated with centralized theme engine (ui.theme).
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 import threading
 import queue
 import time
 import os
 import cv2
 import numpy as np
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Callable
 from loguru import logger
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageDraw, ImageFilter
 
 try:
-    from .widgets import AudioSpectrumVisualizer, LyricsDisplay
-    from ..core.camera import CameraManager
+    from .widgets import AudioSpectrumVisualizer, LyricsDisplay, ModernSlider, RoundedCard
     from ..core.album_pipeline import AlbumDataPipeline
     from ..core.audio_engine import AudioEngine
     from ..core.perspective_detector import PerspectiveDetector
-    from ..models.efficientnet import AlbumFeatureExtractor
     from ..utils.config import load_config
+    from ..utils.paths import CALIBRATION_FILE, COVERS_DIR, PROJECT_ROOT
     from ..ui.screensaver import ScreensaverOverlay
     from ..ui.theme import Colors, Fonts
 except ImportError:
@@ -32,62 +31,50 @@ except ImportError:
     current_dir = Path(__file__).parent
     sys.path.insert(0, str(current_dir.parent))
     
-    from ui.widgets import AudioSpectrumVisualizer, LyricsDisplay
+    from ui.widgets import AudioSpectrumVisualizer, LyricsDisplay, ModernSlider, RoundedCard
     from ui.screensaver import ScreensaverOverlay
     from ui.theme import Colors, Fonts
-    from core.camera import CameraManager
     from core.album_pipeline import AlbumDataPipeline
     from core.perspective_detector import PerspectiveDetector
-    from models.efficientnet import AlbumFeatureExtractor
     from utils.config import load_config
+    from utils.paths import CALIBRATION_FILE, COVERS_DIR, PROJECT_ROOT
     from core.audio_engine import AudioEngine
+
+
+# Cosine similarity threshold (0-1) above which a cover is considered recognized.
+# Different albums in the current database top out at ~0.56; a real match is ~0.85+.
+DEFAULT_CONFIDENCE_THRESHOLD = 0.70
 
 
 class KioskVinylVisionWindow:
     """Hi-Fi Dual-View Dashboard: Now Playing (Kiosk) and Settings & Calibration."""
     
     def __init__(self, config_path: Optional[str] = None):
-        # 1. Load Configuration
+        # 1. Load Configuration (full dictionary including credentials for runtime use)
         self.config_manager = load_config(config_path) if config_path else load_config()
-        
-        if hasattr(self.config_manager, 'config'):
-            cfg = self.config_manager.config
-        elif isinstance(self.config_manager, dict):
-            cfg = self.config_manager
-        else:
-            cfg = {}
-        self.config = cfg
+        self.config: Dict[str, Any] = self.config_manager.to_runtime_dict()
 
         # 2. Initialize Core Modules
-        self.camera_manager = CameraManager(self.config.get('camera', self.config_manager))
         self.perspective_detector = PerspectiveDetector()
 
-        self.feature_extractor = AlbumFeatureExtractor()
-        if hasattr(self.feature_extractor, 'load_model'):
-            self.feature_extractor.load_model()
-        elif hasattr(self.feature_extractor, 'initialize'):
-            self.feature_extractor.initialize()
-
         discogs_cfg = self.config.get('discogs', {})
-        discogs_key = discogs_cfg.get('consumer_key') or discogs_cfg.get('key') or os.getenv('DISCOGS_KEY', '')
-        discogs_secret = discogs_cfg.get('consumer_secret') or discogs_cfg.get('secret') or os.getenv('DISCOGS_SECRET', '')
-        
-        try:
-            self.pipeline = AlbumDataPipeline(discogs_key=discogs_key, discogs_secret=discogs_secret)
-        except TypeError:
-            try:
-                self.pipeline = AlbumDataPipeline(discogs_key, discogs_secret)
-            except Exception:
-                self.pipeline = AlbumDataPipeline(self.config_manager)
+        discogs_key = discogs_cfg.get('consumer_key', '')
+        discogs_secret = discogs_cfg.get('consumer_secret', '')
 
-        if hasattr(self.pipeline, 'initialize'):
-            self.pipeline.initialize()
-        elif hasattr(self.pipeline, 'database') and hasattr(self.pipeline.database, 'initialize'):
-            self.pipeline.database.initialize()
-        elif hasattr(self.pipeline, 'db') and hasattr(self.pipeline.db, 'initialize'):
-            self.pipeline.db.initialize()
+        self.pipeline = AlbumDataPipeline(discogs_key=discogs_key, discogs_secret=discogs_secret)
+        self.pipeline_ready = bool(self.pipeline.initialize())
+        if not self.pipeline_ready:
+            logger.error("Pipeline not initialized: cover recognition will NOT work. "
+                         "Check Discogs credentials, database, and model in the logs above.")
 
-        self.audio_engine = AudioEngine()
+        # Single feature extractor shared with the pipeline (avoids loading the model twice)
+        self.feature_extractor = self.pipeline.feature_extractor
+
+        audio_cfg = self.config.get('audio', {})
+        self.audio_engine = AudioEngine(
+            silence_rms_threshold=float(audio_cfg.get('silence_rms_threshold', 0.015)),
+            silence_timeout_sec=float(audio_cfg.get('silence_timeout_sec', 5.0)),
+        )
 
         # 3. Main Tkinter Window
         self.root = tk.Tk()
@@ -100,6 +87,7 @@ class KioskVinylVisionWindow:
         self.running = False
         self.is_capturing = False
         self.is_calibrating = False
+        self.is_syncing = False
         self.active_corner_idx: Optional[int] = None
         self.current_view = "now_playing"
         self.last_audio_scan_time = 0.0
@@ -121,15 +109,22 @@ class KioskVinylVisionWindow:
         self.cam_disp_h = 270
 
         # Tkinter Variables
-        self.confidence_threshold = tk.DoubleVar(value=0.25)
+        self.confidence_threshold = tk.DoubleVar(value=DEFAULT_CONFIDENCE_THRESHOLD)
+        # Plain copy of the threshold readable from background threads (tk.Variable
+        # instances are not thread-safe and are only touched from the UI thread).
+        self._threshold_value: float = DEFAULT_CONFIDENCE_THRESHOLD
+        self.silence_threshold = tk.DoubleVar(value=self.audio_engine.silence_rms_threshold)
         self.last_likelihood = 0.0
+
+        # Queue to execute actions requested by background threads on the UI thread
+        self._ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
 
         self._load_saved_calibration()
 
-        # Keyboard Bindings
-        self.root.bind("<c>", lambda e: self.toggle_view())
-        self.root.bind("<C>", lambda e: self.toggle_view())
-        self.root.bind("<Escape>", lambda e: self.show_now_playing_view())
+        # Keyboard Bindings (if the screensaver is active, the key only wakes it up)
+        self.root.bind("<c>", lambda e: self._handle_hotkey(self.toggle_view))
+        self.root.bind("<C>", lambda e: self._handle_hotkey(self.toggle_view))
+        self.root.bind("<Escape>", lambda e: self._handle_hotkey(self.show_now_playing_view))
 
         self._init_styles()
         self._create_containers()
@@ -140,16 +135,10 @@ class KioskVinylVisionWindow:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # Screensaver & Standby State
-        screensaver_cfg = self.config.get("screensaver", {}) if isinstance(self.config, dict) else {}
-        if not screensaver_cfg:
-            try:
-                from config.config import SCREENSAVER_CONFIG
-                screensaver_cfg = SCREENSAVER_CONFIG
-            except ImportError:
-                screensaver_cfg = {"enabled": True, "idle_timeout_sec": 10, "slideshow_interval_sec": 10}
+        screensaver_cfg = self.config.get("screensaver", {})
 
-        self.screensaver_enabled = screensaver_cfg.get("enabled", True)
-        self.idle_timeout_sec = float(screensaver_cfg.get("idle_timeout_sec", 10))
+        self.screensaver_enabled = bool(screensaver_cfg.get("enabled", True))
+        self.idle_timeout_sec = float(screensaver_cfg.get("idle_timeout_sec", 120))
         self.is_standby_active = False
         self.last_user_interaction = time.time()
 
@@ -160,9 +149,9 @@ class KioskVinylVisionWindow:
             on_dismiss=self._on_screensaver_wake
         )
 
-        # Traccia click e tasti per aggiornare il timestamp di inattività
+        # Track clicks and key presses to update the idle timestamp
         self.root.bind("<Button-1>", self._record_user_interaction, add="+")
-        self.root.bind("<Key>", self._record_user_interaction, add="+")
+        self.root.bind("<Key>", self._on_any_key, add="+")
 
     def _init_styles(self):
         self.style = ttk.Style()
@@ -192,7 +181,7 @@ class KioskVinylVisionWindow:
             foreground=[('active', Colors.TEXT_PRIMARY)]
         )
 
-        # 2. Pulsante Primario (Azzurro Hi-Fi)
+        # 2. Primary Button (Hi-Fi Cyan)
         self.style.configure(
             "Primary.TButton", 
             font=Fonts.SETTINGS_LABEL, 
@@ -207,7 +196,7 @@ class KioskVinylVisionWindow:
             foreground=[('disabled', Colors.TEXT_DIM)]
         )
 
-        # 3. Pulsante Secondario (Dark Card per Reset, Edit Corners, ecc.)
+        # 3. Secondary Button (Dark Card for Reset, Edit Corners, etc.)
         self.style.configure(
             "Secondary.TButton",
             font=Fonts.SETTINGS_LABEL,
@@ -222,7 +211,7 @@ class KioskVinylVisionWindow:
             foreground=[('active', Colors.TEXT_PRIMARY), ('disabled', Colors.TEXT_DIM)]
         )
 
-        # 4. Pulsante Start (Verde Smeraldo integrato)
+        # 4. Start Button (Emerald Green)
         self.style.configure(
             "Success.TButton",
             font=Fonts.SETTINGS_LABEL,
@@ -237,7 +226,7 @@ class KioskVinylVisionWindow:
             foreground=[('disabled', Colors.TEXT_DIM)]
         )
 
-        # 5. Pulsante Stop (Rosso Corallo integrato)
+        # 5. Stop Button (Coral Red)
         self.style.configure(
             "Danger.TButton",
             font=Fonts.SETTINGS_LABEL,
@@ -250,6 +239,18 @@ class KioskVinylVisionWindow:
         self.style.map("Danger.TButton",
             background=[('active', Colors.ACCENT_DANGER), ('disabled', Colors.BG_CARD_ALT)],
             foreground=[('disabled', Colors.TEXT_DIM)]
+        )
+
+        # 6. Flat Dark Progressbar (Likelihood meter)
+        self.style.configure(
+            "HiFi.Horizontal.TProgressbar",
+            troughcolor=Colors.BORDER_FOCUS,
+            background=Colors.ACCENT_SUCCESS,
+            bordercolor=Colors.BG_CARD,
+            lightcolor=Colors.ACCENT_SUCCESS,
+            darkcolor=Colors.ACCENT_SUCCESS,
+            borderwidth=0,
+            thickness=6
         )
 
     def _create_containers(self):
@@ -273,7 +274,7 @@ class KioskVinylVisionWindow:
         main_content = ttk.Frame(self.now_playing_frame, style="Dark.TFrame")
         main_content.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 20))
         
-        # Proporzione 38% (Colonna 0: Vinile) e 62% (Colonna 1: Testi & Player)
+        # 38% (Column 0: Vinyl) and 62% (Column 1: Lyrics & Player) split
         main_content.columnconfigure(0, weight=38)
         main_content.columnconfigure(1, weight=62)
         main_content.rowconfigure(0, weight=1)
@@ -281,16 +282,24 @@ class KioskVinylVisionWindow:
         # ====================================================
         # FRAME 1: VINYL DETAILS, PRESSING & DISCOGS MARKETPLACE
         # ====================================================
-        vinyl_card = ttk.Frame(main_content, style="Card.TFrame", padding=14)
-        vinyl_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        vinyl_card_shell = RoundedCard(
+            main_content,
+            radius=16,
+            bg_color=Colors.BG_CARD,
+            border_color=Colors.BORDER_SUBTLE,
+            parent_bg=Colors.BG_ROOT,
+            padding=(14, 14),
+        )
+        vinyl_card_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        vinyl_card = vinyl_card_shell.content
 
-        # Copertina Album
-        self.cover_canvas = tk.Canvas(vinyl_card, bg=Colors.BG_CANVAS_EMPTY, width=210, height=210, highlightthickness=0)
-        self.cover_canvas.pack(pady=(0, 8))
+        # Album Cover (rounded with soft drop shadow)
+        self.cover_canvas = tk.Canvas(vinyl_card, bg=Colors.BG_CARD, width=212, height=212, highlightthickness=0, bd=0)
+        self.cover_canvas.pack(pady=(0, 6))
         self._set_default_cover_image()
 
-        # Informazioni Principali (Titolo, Artista, Metadati)
-        self.album_title_label = ttk.Label(vinyl_card, text="Waiting for vinyl...", font=Fonts.ALBUM_TITLE, foreground=Colors.TEXT_PRIMARY, background=Colors.BG_CARD, wraplength=340)
+        # Main Information (Title, Artist, Metadata)
+        self.album_title_label = ttk.Label(vinyl_card, text="Waiting for vinyl...", font=Fonts.ALBUM_TITLE, foreground=Colors.TEXT_PRIMARY, background=Colors.BG_CARD, wraplength=330)
         self.album_title_label.pack(anchor="w", pady=(0, 1))
 
         self.album_artist_label = ttk.Label(
@@ -299,16 +308,26 @@ class KioskVinylVisionWindow:
             font=Fonts.ALBUM_ARTIST, 
             foreground=Colors.ACCENT_PRIMARY, 
             background=Colors.BG_CARD, 
-            wraplength=340
+            wraplength=330
         )
         self.album_artist_label.pack(anchor="w", pady=(0, 2))
 
-        self.album_meta_label = ttk.Label(vinyl_card, text="Year: -- | Label: -- | Genre: --", font=Fonts.ALBUM_META, foreground=Colors.TEXT_MUTED, background=Colors.BG_CARD, wraplength=340)
-        self.album_meta_label.pack(anchor="w", pady=(0, 8))
+        self.album_meta_label = ttk.Label(vinyl_card, text="Year: -- | Label: -- | Genre: --", font=Fonts.ALBUM_META, foreground=Colors.TEXT_MUTED, background=Colors.BG_CARD, wraplength=330)
+        self.album_meta_label.pack(anchor="w", pady=(0, 6))
 
-        # Riquadro Specifiche Stampa (Format & Pressing)
-        pressing_box = tk.Frame(vinyl_card, bg=Colors.BG_CARD_ALT, padx=8, pady=6)
-        pressing_box.pack(fill=tk.X, pady=(0, 8))
+        # Pressing & Format Details Box (rounded inner card)
+        pressing_shell = RoundedCard(
+            vinyl_card,
+            radius=10,
+            bg_color=Colors.BG_CARD_ALT,
+            border_color=Colors.BORDER_SUBTLE,
+            parent_bg=Colors.BG_CARD,
+            padding=(10, 7),
+            auto_height=True,
+            highlight_top=False,
+        )
+        pressing_shell.pack(fill=tk.X, pady=(0, 6))
+        pressing_box = pressing_shell.content
 
         tk.Label(pressing_box, text="PRESSING & FORMAT", font=Fonts.SECTION_HEADER, fg=Colors.TEXT_CAPTION, bg=Colors.BG_CARD_ALT).pack(anchor="w", pady=(0, 2))
         self.format_label = tk.Label(pressing_box, text="Format: Vinyl, LP, Album", font=Fonts.DETAIL_LABEL, fg=Colors.TEXT_SECONDARY, bg=Colors.BG_CARD_ALT, anchor="w")
@@ -316,18 +335,28 @@ class KioskVinylVisionWindow:
         self.catno_label = tk.Label(pressing_box, text="Cat#: -- | Country: --", font=Fonts.DETAIL_LABEL, fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD_ALT, anchor="w")
         self.catno_label.pack(fill=tk.X)
 
-        # Box Marketplace & Community Discogs (Ancorato in basso)
-        discogs_box = tk.Frame(vinyl_card, bg=Colors.BG_DARK_BOX, highlightthickness=1, highlightbackground=Colors.BORDER_SUBTLE, padx=8, pady=6)
-        discogs_box.pack(fill=tk.X, side=tk.BOTTOM)
+        # Discogs Marketplace & Community Box (Anchored at bottom, rounded inner card)
+        discogs_shell = RoundedCard(
+            vinyl_card,
+            radius=10,
+            bg_color=Colors.BG_DARK_BOX,
+            border_color=Colors.BORDER_FOCUS,
+            parent_bg=Colors.BG_CARD,
+            padding=(10, 7),
+            auto_height=True,
+            highlight_top=False,
+        )
+        discogs_shell.pack(fill=tk.X, side=tk.BOTTOM)
+        discogs_box = discogs_shell.content
 
-        # Riga 1: Header Marketplace & Copie in vendita
+        # Row 1: Marketplace Header & Copies for Sale
         header_mkt = tk.Frame(discogs_box, bg=Colors.BG_DARK_BOX)
         header_mkt.pack(fill=tk.X, pady=(0, 2))
         tk.Label(header_mkt, text="DISCOGS MARKETPLACE", font=Fonts.SECTION_HEADER, fg=Colors.ACCENT_DISCOGS, bg=Colors.BG_DARK_BOX).pack(side=tk.LEFT)
         self.discogs_for_sale_label = tk.Label(header_mkt, text="For sale: --", font=Fonts.DETAIL_LABEL, fg=Colors.TEXT_MUTED, bg=Colors.BG_DARK_BOX)
         self.discogs_for_sale_label.pack(side=tk.RIGHT)
 
-        # Riga 2: Community Rating e Indicatori Collezionismo (Have / Want)
+        # Row 2: Community Rating & Collector Stats (Have / Want)
         community_row = tk.Frame(discogs_box, bg=Colors.BG_DARK_BOX)
         community_row.pack(fill=tk.X, pady=(0, 4))
         self.rating_label = tk.Label(community_row, text="★ --/5.0", font=Fonts.DETAIL_VALUE, fg=Colors.ACCENT_WARNING, bg=Colors.BG_DARK_BOX)
@@ -335,10 +364,10 @@ class KioskVinylVisionWindow:
         self.have_want_label = tk.Label(community_row, text="Have: -- • Want: --", font=Fonts.DETAIL_LABEL, fg=Colors.TEXT_MUTED, bg=Colors.BG_DARK_BOX)
         self.have_want_label.pack(side=tk.RIGHT)
 
-        # Separatore visivo sottile
+        # Subtle visual divider
         tk.Frame(discogs_box, bg=Colors.BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(1, 4))
 
-        # Riga 3: Fasce di Prezzo Min / Med / Max
+        # Row 3: Price Tiers (Min / Med / Max)
         stats_row = tk.Frame(discogs_box, bg=Colors.BG_DARK_BOX)
         stats_row.pack(fill=tk.X)
 
@@ -354,20 +383,92 @@ class KioskVinylVisionWindow:
         # ====================================================
         # FRAME 2: LYRICS & AUDIO SPECTRUM (62%)
         # ====================================================
-        lyrics_card = ttk.Frame(main_content, style="Card.TFrame", padding=15)
-        lyrics_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        lyrics_card_shell = RoundedCard(
+            main_content,
+            radius=16,
+            bg_color=Colors.BG_CARD,
+            border_color=Colors.BORDER_SUBTLE,
+            parent_bg=Colors.BG_ROOT,
+            padding=(16, 14),
+        )
+        lyrics_card_shell.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        lyrics_card = lyrics_card_shell.content
 
         self.lyrics_display = LyricsDisplay(lyrics_card)
-        self.lyrics_display.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        self.lyrics_display.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        self.audio_visualizer = AudioSpectrumVisualizer(lyrics_card, width=540, height=45)
+        self.audio_visualizer = AudioSpectrumVisualizer(lyrics_card, width=540, height=46)
         self.audio_visualizer.pack(fill=tk.X, side=tk.BOTTOM)
+
+    @staticmethod
+    def _make_rounded_cover(img: Image.Image, size: int = 196, radius: int = 14) -> ImageTk.PhotoImage:
+        """Render album cover with smooth anti-aliased rounded corners and a subtle drop shadow."""
+        canvas_size = 212
+        bg_hex = Colors.BG_CARD.lstrip("#")
+        bg_rgb = (int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16))
+        base = Image.new("RGBA", (canvas_size, canvas_size), (*bg_rgb, 255))
+
+        offset = (canvas_size - size) // 2
+
+        # Soft blurred drop shadow
+        shadow = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+        s_draw = ImageDraw.Draw(shadow)
+        s_draw.rounded_rectangle(
+            [offset, offset + 4, offset + size, offset + size + 4],
+            radius=radius,
+            fill=(0, 0, 0, 145),
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=6))
+        base = Image.alpha_composite(base, shadow)
+
+        # Anti-aliased rounded mask (4x supersampled)
+        cover = img.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        mask_hi = Image.new("L", (size * 4, size * 4), 0)
+        ImageDraw.Draw(mask_hi).rounded_rectangle(
+            [0, 0, size * 4 - 1, size * 4 - 1],
+            radius=radius * 4,
+            fill=255,
+        )
+        mask = mask_hi.resize((size, size), Image.Resampling.LANCZOS)
+        base.paste(cover, (offset, offset), mask)
+
+        # Subtle glossy rim border
+        rim = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+        ImageDraw.Draw(rim).rounded_rectangle(
+            [offset, offset, offset + size - 1, offset + size - 1],
+            radius=radius,
+            outline=(255, 255, 255, 36),
+            width=1,
+        )
+        base = Image.alpha_composite(base, rim)
+        return ImageTk.PhotoImage(base.convert("RGB"))
 
     def _set_default_cover_image(self):
         self.cover_canvas.delete("all")
-        self.cover_canvas.create_rectangle(5, 5, 205, 205, outline=Colors.BORDER_SUBTLE, width=1, dash=(4, 4))
-        self.cover_canvas.create_text(105, 90, text="💿", font=(Fonts.FAMILY_MAIN, 36), fill=Colors.BORDER_FOCUS)
-        self.cover_canvas.create_text(105, 135, text="No vinyl detected", font=Fonts.SETTINGS_DETAIL, fill=Colors.TEXT_DIM)
+        canvas_size = 212
+        bg_hex = Colors.BG_CARD.lstrip("#")
+        bg_rgb = (int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16))
+        empty_hex = Colors.BG_CANVAS_EMPTY.lstrip("#")
+        empty_rgb = (int(empty_hex[0:2], 16), int(empty_hex[2:4], 16), int(empty_hex[4:6], 16))
+        b_hex = Colors.BORDER_FOCUS.lstrip("#")
+        b_rgb = (int(b_hex[0:2], 16), int(b_hex[2:4], 16), int(b_hex[4:6], 16))
+
+        scale = 2
+        s = canvas_size * scale
+        img = Image.new("RGB", (s, s), bg_rgb)
+        draw = ImageDraw.Draw(img)
+        pad = 8 * scale
+        draw.rounded_rectangle(
+            [pad, pad, s - pad, s - pad],
+            radius=14 * scale,
+            fill=empty_rgb,
+            outline=b_rgb,
+            width=scale,
+        )
+        self._cover_img_ref = ImageTk.PhotoImage(img.resize((canvas_size, canvas_size), Image.Resampling.LANCZOS))
+        self.cover_canvas.create_image(0, 0, anchor=tk.NW, image=self._cover_img_ref)
+        self.cover_canvas.create_text(106, 92, text="💿", font=(Fonts.FAMILY_MAIN, 36), fill=Colors.BORDER_FOCUS)
+        self.cover_canvas.create_text(106, 138, text="No vinyl detected", font=Fonts.SETTINGS_DETAIL, fill=Colors.TEXT_DIM)
 
     # ==========================================
     # 2. VIEW: SETTINGS & CALIBRATION
@@ -388,9 +489,17 @@ class KioskVinylVisionWindow:
         content.columnconfigure(1, weight=4)
         content.rowconfigure(0, weight=1)
 
-        # Left Column: Native Camera Canvas
-        cam_frame = ttk.Frame(content, style="Card.TFrame", padding=10)
-        cam_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        # Left Column: Native Camera Canvas (rounded card)
+        cam_shell = RoundedCard(
+            content,
+            radius=16,
+            bg_color=Colors.BG_CARD,
+            border_color=Colors.BORDER_SUBTLE,
+            parent_bg=Colors.BG_ROOT,
+            padding=(12, 12),
+        )
+        cam_shell.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        cam_frame = cam_shell.content
 
         self.native_cam_canvas = tk.Canvas(
             cam_frame, 
@@ -406,11 +515,19 @@ class KioskVinylVisionWindow:
         self.native_cam_canvas.bind("<B1-Motion>", self._on_canvas_drag)
         self.native_cam_canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
 
-        # Right Column: Controls
-        ctrl_frame = ttk.Frame(content, style="Card.TFrame", padding=12)
-        ctrl_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        # Right Column: Controls (rounded card)
+        ctrl_shell = RoundedCard(
+            content,
+            radius=16,
+            bg_color=Colors.BG_CARD,
+            border_color=Colors.BORDER_SUBTLE,
+            parent_bg=Colors.BG_ROOT,
+            padding=(12, 10),
+        )
+        ctrl_shell.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        ctrl_frame = ctrl_shell.content
 
-        ttk.Label(ctrl_frame, text="Stream Control", font=Fonts.SETTINGS_LABEL, foreground=Colors.TEXT_PRIMARY, background=Colors.BG_CARD).pack(anchor="w", pady=(0, 4))
+        ttk.Label(ctrl_frame, text="Stream Control", font=Fonts.SETTINGS_LABEL, foreground=Colors.TEXT_PRIMARY, background=Colors.BG_CARD).pack(anchor="w", pady=(0, 3))
 
         btn_row = ttk.Frame(ctrl_frame, style="Card.TFrame")
         btn_row.pack(fill=tk.X, pady=2)
@@ -422,40 +539,69 @@ class KioskVinylVisionWindow:
         self.stop_btn.config(state="disabled")
 
         self.status_label = ttk.Label(ctrl_frame, text="● In Standby", font=Fonts.SETTINGS_DETAIL, foreground=Colors.ACCENT_DANGER, background=Colors.BG_CARD)
-        self.status_label.pack(anchor="w", pady=(2, 6))
+        self.status_label.pack(anchor="w", pady=(2, 4))
 
         # AI Crop Preview
-        ttk.Label(ctrl_frame, text="AI Processed Crop:", font=Fonts.SETTINGS_LABEL, foreground=Colors.TEXT_PRIMARY, background=Colors.BG_CARD).pack(anchor="w", pady=(0, 3))
+        ttk.Label(ctrl_frame, text="AI Processed Crop:", font=Fonts.SETTINGS_LABEL, foreground=Colors.TEXT_PRIMARY, background=Colors.BG_CARD).pack(anchor="w", pady=(0, 2))
         
-        self.warp_preview_canvas = tk.Canvas(ctrl_frame, bg=Colors.BG_ROOT, width=140, height=140, highlightthickness=1, highlightbackground=Colors.BORDER_FOCUS, bd=0)
-        self.warp_preview_canvas.pack(anchor="center", pady=(0, 6))
-        self.warp_preview_canvas.create_text(70, 70, text="Waiting for frame...", fill=Colors.TEXT_DIM, font=Fonts.ALBUM_META)
+        self.warp_preview_canvas = tk.Canvas(ctrl_frame, bg=Colors.BG_ROOT, width=105, height=105, highlightthickness=1, highlightbackground=Colors.BORDER_FOCUS, bd=0)
+        self.warp_preview_canvas.pack(anchor="center", pady=(0, 4))
+        self.warp_preview_canvas.create_text(52, 52, text="Waiting...", fill=Colors.TEXT_DIM, font=Fonts.ALBUM_META)
 
         # Threshold & Likelihood Parameters
         thresh_header = ttk.Frame(ctrl_frame, style="Card.TFrame")
-        thresh_header.pack(fill=tk.X, pady=(2, 2))
+        thresh_header.pack(fill=tk.X, pady=(1, 1))
         ttk.Label(thresh_header, text="Confidence Threshold:", style="Detail.TLabel").pack(side=tk.LEFT)
         self.thresh_val_label = ttk.Label(thresh_header, text=f"{self.confidence_threshold.get():.2f}", font=Fonts.SETTINGS_LABEL, foreground=Colors.ACCENT_PRIMARY, background=Colors.BG_CARD)
         self.thresh_val_label.pack(side=tk.RIGHT)
 
-        self.thresh_scale = ttk.Scale(
-            ctrl_frame, 
-            from_=0.10, 
-            to=0.99, 
-            variable=self.confidence_threshold, 
-            orient=tk.HORIZONTAL,
-            command=self._on_threshold_change
+        self.thresh_scale = ModernSlider(
+            ctrl_frame,
+            from_=0.10,
+            to=0.99,
+            variable=self.confidence_threshold,
+            command=self._on_threshold_change,
+            accent_color=Colors.ACCENT_PRIMARY
         )
-        self.thresh_scale.pack(fill=tk.X, pady=(0, 4))
+        self.thresh_scale.pack(fill=tk.X, pady=(0, 3))
 
         like_header = ttk.Frame(ctrl_frame, style="Card.TFrame")
-        like_header.pack(fill=tk.X, pady=(2, 2))
+        like_header.pack(fill=tk.X, pady=(1, 1))
         ttk.Label(like_header, text="Current Likelihood:", style="Detail.TLabel").pack(side=tk.LEFT)
         self.likelihood_label = ttk.Label(like_header, text="0.0%", font=Fonts.SETTINGS_LABEL, foreground=Colors.TEXT_MUTED, background=Colors.BG_CARD)
         self.likelihood_label.pack(side=tk.RIGHT)
 
-        self.likelihood_bar = ttk.Progressbar(ctrl_frame, orient=tk.HORIZONTAL, mode='determinate', maximum=100)
-        self.likelihood_bar.pack(fill=tk.X, pady=(0, 8))
+        self.likelihood_bar = ttk.Progressbar(
+            ctrl_frame,
+            orient=tk.HORIZONTAL,
+            mode='determinate',
+            maximum=100,
+            style="HiFi.Horizontal.TProgressbar"
+        )
+        self.likelihood_bar.pack(fill=tk.X, pady=(2, 5))
+
+        # Audio Silence Threshold Parameter
+        silence_header = ttk.Frame(ctrl_frame, style="Card.TFrame")
+        silence_header.pack(fill=tk.X, pady=(1, 1))
+        ttk.Label(silence_header, text="Silence Threshold:", style="Detail.TLabel").pack(side=tk.LEFT)
+        self.silence_val_label = ttk.Label(
+            silence_header,
+            text=f"{self.silence_threshold.get():.3f} (RMS 0.000)",
+            font=Fonts.SETTINGS_DETAIL,
+            foreground=Colors.ACCENT_PRIMARY,
+            background=Colors.BG_CARD
+        )
+        self.silence_val_label.pack(side=tk.RIGHT)
+
+        self.silence_scale = ModernSlider(
+            ctrl_frame,
+            from_=0.001,
+            to=0.100,
+            variable=self.silence_threshold,
+            command=self._on_silence_threshold_change,
+            accent_color=Colors.ACCENT_SUCCESS
+        )
+        self.silence_scale.pack(fill=tk.X, pady=(0, 5))
 
         # Corner Calibration Controls
         calib_btn_row = ttk.Frame(ctrl_frame, style="Card.TFrame")
@@ -475,9 +621,106 @@ class KioskVinylVisionWindow:
         reset_calib_btn = ttk.Button(calib_btn_row, text="Reset", style="Secondary.TButton", command=self._reset_calibration)
         reset_calib_btn.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
 
+        # Local Database Sync (Discogs Collection)
+        tk.Frame(ctrl_frame, bg=Colors.BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(8, 6))
+
+        self.sync_collection_btn = ttk.Button(
+            ctrl_frame,
+            text="🔄 Sync Discogs Collection",
+            style="Primary.TButton",
+            command=self._on_sync_collection
+        )
+        self.sync_collection_btn.pack(fill=tk.X, pady=(0, 3))
+
+        db_count = self.pipeline.database.get_album_count() if self.pipeline_ready else 0
+        initial_sync_text = f"Local DB: {db_count} albums" if self.pipeline_ready else "Local DB: unavailable"
+        self.sync_status_label = ttk.Label(
+            ctrl_frame,
+            text=initial_sync_text,
+            font=Fonts.SETTINGS_DETAIL,
+            foreground=Colors.TEXT_MUTED,
+            background=Colors.BG_CARD
+        )
+        self.sync_status_label.pack(anchor="w")
+
+    def _on_sync_collection(self):
+        """Trigger incremental Discogs collection sync in a background thread."""
+        if self.is_syncing:
+            return
+
+        if not self.pipeline_ready:
+            self.sync_status_label.config(text="Pipeline not initialized", foreground=Colors.ACCENT_DANGER)
+            return
+
+        username = str(self.config.get("discogs", {}).get("username", "")).strip()
+        if not username:
+            logger.warning("[Sync] Discogs username not configured in config/config.py")
+            self.sync_status_label.config(
+                text="Set DISCOGS_CONFIG['username'] in config.py",
+                foreground=Colors.ACCENT_WARNING
+            )
+            return
+
+        self.is_syncing = True
+        self.sync_collection_btn.config(state="disabled", text="⏳ Syncing Collection...")
+        self.sync_status_label.config(text=f"Syncing '{username}'...", foreground=Colors.ACCENT_PRIMARY)
+
+        threading.Thread(
+            target=self._sync_collection_worker,
+            args=(username,),
+            daemon=True
+        ).start()
+
+    def _sync_collection_worker(self, username: str):
+        """Background worker that runs incremental collection sync."""
+        try:
+            stats = self.pipeline.sync_user_collection(username)
+            total = self.pipeline.database.get_album_count()
+            self._post_to_ui(lambda: self._on_sync_finished(stats, total))
+        except Exception as e:
+            logger.error(f"[Sync] Collection sync failed: {e}")
+            err_msg = str(e)
+            self._post_to_ui(lambda: self._on_sync_finished({}, 0, error=err_msg))
+
+    def _on_sync_finished(self, stats: Dict[str, Any], total: int, error: Optional[str] = None):
+        """Update UI once collection sync completes."""
+        self.is_syncing = False
+        self.sync_collection_btn.config(state="normal", text="🔄 Sync Discogs Collection")
+
+        if error or stats.get("error"):
+            msg = error or stats.get("error")
+            self.sync_status_label.config(text=f"Sync failed: {msg}", foreground=Colors.ACCENT_DANGER)
+            return
+
+        imported = stats.get("imported", 0)
+        errors = stats.get("errors", 0)
+        if errors:
+            self.sync_status_label.config(
+                text=f"Synced: +{imported} new, {errors} err ({total} total)",
+                foreground=Colors.ACCENT_WARNING
+            )
+        else:
+            self.sync_status_label.config(
+                text=f"Synced: +{imported} new ({total} total)",
+                foreground=Colors.ACCENT_SUCCESS
+            )
+
     def _on_threshold_change(self, val):
         v = float(val)
+        self._threshold_value = v
         self.thresh_val_label.config(text=f"{v:.2f}")
+
+    def _on_silence_threshold_change(self, val):
+        v = float(val)
+        self.audio_engine.silence_rms_threshold = v
+        self._update_silence_label()
+
+    def _update_silence_label(self):
+        if hasattr(self, 'silence_val_label'):
+            thresh = self.audio_engine.silence_rms_threshold
+            rms = self.audio_engine.current_rms
+            color = Colors.ACCENT_SUCCESS if self.audio_engine.is_audio_active else Colors.ACCENT_PRIMARY
+            self.silence_val_label.config(text=f"{thresh:.3f} (RMS {rms:.3f})", foreground=color)
 
     # ==========================================
     # CALIBRATION
@@ -499,7 +742,7 @@ class KioskVinylVisionWindow:
             logger.warning("[⚡ Auto-Calibrate] Could not find a clear 4-corner polygon.")
 
     def _load_saved_calibration(self):
-        calib_file = "calibration.npy"
+        calib_file = str(CALIBRATION_FILE)
         loaded = False
         if os.path.exists(calib_file):
             try:
@@ -519,7 +762,7 @@ class KioskVinylVisionWindow:
 
     def _save_calibration(self):
         if self.calibrated_corners is not None:
-            np.save("calibration.npy", self.calibrated_corners)
+            np.save(str(CALIBRATION_FILE), self.calibrated_corners)
 
     def _reset_calibration(self):
         cx, cy = self.cam_disp_w // 2, self.cam_disp_h // 2
@@ -593,7 +836,10 @@ class KioskVinylVisionWindow:
         self.is_capturing = True
         self.start_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
-        self.status_label.config(text="● Active Recognition", foreground=Colors.ACCENT_SUCCESS)
+        if self.pipeline_ready:
+            self.status_label.config(text="● Active Recognition", foreground=Colors.ACCENT_SUCCESS)
+        else:
+            self.status_label.config(text="● Active (cover DB unavailable)", foreground=Colors.ACCENT_WARNING)
         
         logger.info("[▶] Starting Audio Engine and Vision Threads...")
         self.audio_engine.start()
@@ -677,53 +923,30 @@ class KioskVinylVisionWindow:
                     match_found = None
                     best_score = 0.0
 
-                    if hasattr(self.feature_extractor, 'extract_features'):
-                        emb = self.feature_extractor.extract_features(rgb_crop)
-                        db = getattr(self.pipeline, 'database', None) or getattr(self.pipeline, 'db', None)
-                        
-                        if db is not None:
-                            for attr in ['similarity_threshold', 'threshold', 'min_confidence', 'min_similarity']:
-                                if hasattr(db, attr):
-                                    setattr(db, attr, 0.0)
-
-                            if hasattr(db, 'collection') and hasattr(db.collection, 'query'):
-                                try:
-                                    q_emb = emb.tolist() if hasattr(emb, 'tolist') else emb
-                                    res = db.collection.query(query_embeddings=[q_emb], n_results=1)
-                                    if res and res.get('distances') and len(res['distances'][0]) > 0:
-                                        dist = float(res['distances'][0][0])
-                                        best_score = max(0.0, 1.0 - dist)
-                                        if res.get('metadatas') and len(res['metadatas'][0]) > 0:
-                                            match_found = res['metadatas'][0][0]
-                                except Exception:
-                                    pass
-
-                            if match_found is None and hasattr(db, 'search_similar'):
-                                raw = db.search_similar(emb)
-                                if raw:
-                                    top = raw[0] if isinstance(raw, list) else raw
-                                    if isinstance(top, tuple) and len(top) == 2:
-                                        match_found, val = top
-                                        best_score = float(val)
-                                    elif isinstance(top, dict):
-                                        match_found = top
-                                        for key in ['similarity', 'confidence', 'score', 'somiglianza']:
-                                            if key in top:
-                                                best_score = float(top[key])
-                                                break
-                                        else:
-                                            if 'distance' in top:
-                                                best_score = max(0.0, 1.0 - float(top['distance']))
-
-                    if best_score > 1.0:
-                        best_score = best_score / 100.0
+                    if self.pipeline_ready:
+                        # rgb_crop is already RGB: pass is_bgr=False so R/B channels are not
+                        # swapped relative to the embeddings stored in the database.
+                        emb = self.feature_extractor.extract_features(rgb_crop, is_bgr=False)
+                        if emb is not None:
+                            results = self.pipeline.database.search_similar(
+                                emb, n_results=1, confidence_threshold=0.0
+                            )
+                            if results:
+                                top = results[0]
+                                # 'similarity' is cosine similarity (0-1)
+                                best_score = float(top.get('similarity', 0.0))
+                                match_found = dict(top.get('metadata') or {})
+                                match_found.setdefault('id', top.get('id'))
 
                     self.last_likelihood = max(0.0, min(1.0, best_score))
 
-                    current_threshold = self.confidence_threshold.get()
-                    if match_found and self.last_likelihood >= current_threshold:
-                        title = match_found.get('title', 'N/A') if isinstance(match_found, dict) else str(match_found)
-                        logger.info(f"[✔] Valid Match ({self.last_likelihood:.1%}): {title}")
+                    if match_found and self.last_likelihood >= self._threshold_value:
+                        title = match_found.get('title', 'N/A')
+                        disc_id = match_found.get('id')
+                        if disc_id != self.last_matched_id:
+                            logger.info(f"[✔] Valid Match ({self.last_likelihood:.1%}): {title}")
+                        else:
+                            logger.debug(f"[✔] Valid Match ({self.last_likelihood:.1%}): {title}")
                         if not self.result_queue.full():
                             self.result_queue.put(match_found)
 
@@ -753,12 +976,18 @@ class KioskVinylVisionWindow:
         if not self.running:
             return
 
+        self._drain_ui_queue()
         self._check_idle_standby()
 
         if self.is_standby_active:
-            if self.running:
-                self.root.after(100, self._update_ui)
-            return
+            # Automatically wake from standby when music resumes
+            if self.is_capturing and self.audio_engine.running and self.audio_engine.is_audio_active:
+                logger.info("🎵 Audio detected: waking up from standby.")
+                self.screensaver.wake()
+            else:
+                if self.running:
+                    self.root.after(100, self._update_ui)
+                return
 
         try:
             if self.current_view == "settings":
@@ -786,14 +1015,14 @@ class KioskVinylVisionWindow:
                 if self.latest_warped_rgb is not None:
                     try:
                         pil_crop = Image.fromarray(self.latest_warped_rgb)
-                        pil_crop = pil_crop.resize((140, 140), Image.Resampling.BILINEAR)
+                        pil_crop = pil_crop.resize((105, 105), Image.Resampling.BILINEAR)
                         self._warp_preview_tk = ImageTk.PhotoImage(image=pil_crop)
                         self.warp_preview_canvas.delete("all")
                         self.warp_preview_canvas.create_image(0, 0, anchor=tk.NW, image=self._warp_preview_tk)
                     except Exception:
                         pass
 
-                # 3. Update Likelihood & Progress Bar
+                # 3. Update Likelihood, Progress Bar & Live Audio RMS
                 if hasattr(self, 'likelihood_bar') and hasattr(self, 'likelihood_label'):
                     pct = self.last_likelihood * 100.0
                     self.likelihood_bar['value'] = pct
@@ -804,6 +1033,8 @@ class KioskVinylVisionWindow:
                     else:
                         color = Colors.ACCENT_PRIMARY if pct > 30.0 else Colors.TEXT_MUTED
                         self.likelihood_label.config(text=f"{pct:.1f}%", foreground=color)
+
+                self._update_silence_label()
 
             # 4. Cover Recognition Results
             try:
@@ -839,7 +1070,10 @@ class KioskVinylVisionWindow:
                 self.lyrics_display.update_progress(elapsed_sec, total_duration)
 
                 try:
-                    if hasattr(self.audio_engine, 'get_7_lyrics_lines'):
+                    if hasattr(self.audio_engine, 'get_lyrics_state'):
+                        lyrics_texts, active_idx = self.audio_engine.get_lyrics_state()
+                        self.lyrics_display.update_lyrics_smooth(track_name, lyrics_texts, active_idx)
+                    elif hasattr(self.audio_engine, 'get_7_lyrics_lines'):
                         p3, p2, p1, curr, n1, n2, n3 = self.audio_engine.get_7_lyrics_lines()
                         self.lyrics_display.update_lyrics_7lines(track_name, p3, p2, p1, curr, n1, n2, n3)
                 except Exception as e:
@@ -892,28 +1126,24 @@ class KioskVinylVisionWindow:
             threading.Thread(target=self._fetch_marketplace_data_async, args=(disc_id,), daemon=True).start()
 
         cover_candidates = []
-        for k in ['cover_image_path', 'cover_path', 'image_path', 'local_image_path', 'cover_file', 'cover']:
+        for k in ['local_cover_path', 'cover_image_path', 'cover_path', 'image_path', 'local_image_path', 'cover_file', 'cover']:
             val = match.get(k)
             if val and isinstance(val, str):
-                cover_candidates.extend([val, os.path.join(os.getcwd(), val)])
+                # Relative paths are resolved from the project root, not the current working directory
+                cover_candidates.extend([val, str(PROJECT_ROOT / val)])
 
         if disc_id:
             for ext in ['jpg', 'png', 'jpeg', 'webp']:
-                cover_candidates.extend([
-                    f"data/covers/{disc_id}.{ext}",
-                    f"covers/{disc_id}.{ext}",
-                    os.path.join(os.getcwd(), "data", "covers", f"{disc_id}.{ext}")
-                ])
+                cover_candidates.append(str(COVERS_DIR / f"{disc_id}.{ext}"))
 
         loaded = False
         for path in cover_candidates:
             if path and os.path.isfile(path):
                 try:
                     img = Image.open(path)
-                    img = img.resize((200, 200), Image.Resampling.LANCZOS)
-                    self._cover_img_ref = ImageTk.PhotoImage(img)
+                    self._cover_img_ref = self._make_rounded_cover(img)
                     self.cover_canvas.delete("all")
-                    self.cover_canvas.create_image(105, 105, anchor=tk.CENTER, image=self._cover_img_ref)
+                    self.cover_canvas.create_image(106, 106, anchor=tk.CENTER, image=self._cover_img_ref)
                     loaded = True
                     break
                 except Exception:
@@ -1006,11 +1236,6 @@ class KioskVinylVisionWindow:
                         if len(prices_found) >= 3:
                             vals = [float(p.replace(',', '.')) for p in prices_found[-3:]]
                             real_min, real_med, real_max = vals[0], vals[1], vals[2]
-                        elif len(prices_found) >= 1:
-                            for p_str in prices_found:
-                                val = float(p_str.replace(',', '.'))
-                                if "27.71" in p_str or abs(val - 27.71) < 0.05:
-                                    real_med = val
 
                     if real_min is None and lowest_for_sale is not None:
                         real_min = float(lowest_for_sale)
@@ -1032,11 +1257,11 @@ class KioskVinylVisionWindow:
                 'format_str': fmt_str
             }
 
-            self.root.after(0, lambda: self._update_marketplace_ui(mkt_data))
+            self._post_to_ui(lambda: self._update_marketplace_ui(mkt_data))
 
         except Exception as e:
             logger.warning(f"[!] Error fetching Discogs rates for ID {release_id}: {e}")
-            self.root.after(0, lambda: self.discogs_for_sale_label.config(text="For sale: N/A"))
+            self._post_to_ui(lambda: self.discogs_for_sale_label.config(text="For sale: N/A"))
 
     def _update_marketplace_ui(self, data: Dict[str, Any]):
         """Formats and displays copies for sale, ratings, pressing details, and price tiers."""
@@ -1095,17 +1320,64 @@ class KioskVinylVisionWindow:
         """Records the timestamp of the last manual user touch/click."""
         self.last_user_interaction = time.time()
 
+    def _wake_if_standby(self) -> bool:
+        """Dismiss the screensaver if active. Returns True if it was active."""
+        if self.screensaver.is_active:
+            self.screensaver.wake()
+            return True
+        return False
+
+    def _on_any_key(self, event=None):
+        """Any key press: refresh idle timestamp and wake the screensaver."""
+        self._record_user_interaction(event)
+        self._wake_if_standby()
+
+    def _handle_hotkey(self, action: Callable[[], None]):
+        """Hotkeys (C / Esc): while screensaver is active, only wake it up."""
+        self._record_user_interaction()
+        if not self._wake_if_standby():
+            action()
+
+    def _post_to_ui(self, fn: Callable[[], None]):
+        """Enqueue a callback to run on the UI thread (thread-safe)."""
+        self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self):
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fn()
+            except Exception as e:
+                logger.debug(f"UI callback error: {e}")
+
     def _check_idle_standby(self):
         """
-        Activates screensaver after idle timeout ONLY if capture is stopped manually.
-        Never interrupts when capture/audio recognition is active.
+        Activates screensaver after idle timeout when capture is stopped OR when
+        audio playback has stopped (silence detected and no active track).
+        Never interrupts while music is playing, syncing, or calibrating.
         """
-        if self.is_capturing or not self.screensaver_enabled or self.is_standby_active or self.screensaver.is_active:
+        if not self.screensaver_enabled or self.is_standby_active or self.screensaver.is_active:
             return
+
+        if self.is_syncing or self.is_calibrating:
+            self.last_user_interaction = time.time()
+            return
+
+        if self.is_capturing:
+            if not self.audio_engine.running:
+                return
+            # Music is active or a track is currently playing: keep resetting idle timer
+            if self.audio_engine.is_audio_active or self.audio_engine.current_track is not None:
+                self.last_user_interaction = time.time()
+                return
 
         idle_time = time.time() - self.last_user_interaction
         if idle_time >= self.idle_timeout_sec:
-            logger.info(f"⏳ Standby triggered: capture is STOPPED and idle for {idle_time:.1f}s.")
+            reason = "audio playback stopped" if self.is_capturing else "capture is STOPPED"
+            logger.info(f"⏳ Standby triggered: {reason} and idle for {idle_time:.1f}s.")
             self.is_standby_active = True
             self.screensaver.show()
 

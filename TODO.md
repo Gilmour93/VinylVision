@@ -16,7 +16,7 @@ This document tracks planned features, enhancements, and technical debt for upco
 - [x] **Standby & Screensaver Mode**
   - Displays a full-screen ambient slideshow cycling through random album covers and artist info from the local collection database when idle (no vinyl on stand for $N$ minutes).
   - Wakes up instantly on touch/click.
-- [ ] **Smooth Lyrics Scrolling**
+- [x] **Smooth Lyrics Scrolling**
   - Implement smooth transition animations between active lyric lines instead of instant text jumps.
 - [ ] **Touchscreen Gesture Controls**
   - Add tap-to-refresh, swipe-to-switch views, and touch-friendly settings controls.

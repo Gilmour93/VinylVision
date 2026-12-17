@@ -6,9 +6,12 @@ Handles loading and validation of application settings.
 
 import os
 import json
-from typing import Dict, Any, Optional
+import importlib.util
+from typing import Dict, Any
 from dataclasses import dataclass
 from loguru import logger
+
+from .paths import resolve_project_path
 
 
 @dataclass
@@ -42,8 +45,25 @@ class DiscogsConfig:
     """Discogs API configuration settings."""
     consumer_key: str = ''
     consumer_secret: str = ''
+    user_token: str = ''
+    username: str = ''
     rate_limit_delay: float = 1.0
     max_search_results: int = 10
+
+
+@dataclass
+class ScreensaverConfig:
+    """Screensaver & standby configuration settings."""
+    enabled: bool = True
+    idle_timeout_sec: float = 120.0
+    slideshow_interval_sec: float = 10.0
+
+
+@dataclass
+class AudioConfig:
+    """Audio engine and silence detection configuration settings."""
+    silence_rms_threshold: float = 0.015
+    silence_timeout_sec: float = 5.0
 
 
 @dataclass
@@ -65,11 +85,14 @@ class ConfigManager:
         Args:
             config_file: Path to configuration file
         """
-        self.config_file = config_file
+        # Path resolved relative to the project root (not the current working directory)
+        self.config_file = str(resolve_project_path(config_file))
         self.camera = CameraConfig()
         self.model = ModelConfig()
         self.database = DatabaseConfig()
         self.discogs = DiscogsConfig()
+        self.screensaver = ScreensaverConfig()
+        self.audio = AudioConfig()
         self.ui = UIConfig()
         
     def load_config(self) -> bool:
@@ -84,15 +107,11 @@ class ConfigManager:
                 logger.warning(f"Config file {self.config_file} not found, using defaults")
                 return self._load_from_environment()
             
-            # Import config as Python module
-            config_dir = os.path.dirname(self.config_file)
-            config_name = os.path.splitext(os.path.basename(self.config_file))[0]
-            
-            import sys
-            if config_dir not in sys.path:
-                sys.path.insert(0, config_dir)
-            
-            config_module = __import__(config_name)
+            # Load the config file directly by path without modifying sys.path
+            # (avoids shadowing the 'config' package/module).
+            spec = importlib.util.spec_from_file_location("vinylvision_user_config", self.config_file)
+            config_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(config_module)
             
             # Load configuration sections
             if hasattr(config_module, 'CAMERA_CONFIG'):
@@ -110,6 +129,15 @@ class ConfigManager:
             if hasattr(config_module, 'UI_CONFIG'):
                 self._update_ui_config(config_module.UI_CONFIG)
             
+            if hasattr(config_module, 'SCREENSAVER_CONFIG'):
+                self._update_screensaver_config(config_module.SCREENSAVER_CONFIG)
+            
+            if hasattr(config_module, 'AUDIO_CONFIG'):
+                self._update_audio_config(config_module.AUDIO_CONFIG)
+            
+            # Environment variables take precedence over the file when set
+            self._load_from_environment()
+            
             logger.info(f"Configuration loaded from {self.config_file}")
             return True
             
@@ -126,13 +154,27 @@ class ConfigManager:
         """
         loaded = False
         
-        # Discogs configuration from environment
-        if 'DISCOGS_CONSUMER_KEY' in os.environ:
-            self.discogs.consumer_key = os.environ['DISCOGS_CONSUMER_KEY']
-            loaded = True
+        # Discogs configuration from environment (supports both legacy and current names)
+        for env_name in ('DISCOGS_CONSUMER_KEY', 'DISCOGS_KEY'):
+            if os.environ.get(env_name):
+                self.discogs.consumer_key = os.environ[env_name]
+                loaded = True
+                break
         
-        if 'DISCOGS_CONSUMER_SECRET' in os.environ:
-            self.discogs.consumer_secret = os.environ['DISCOGS_CONSUMER_SECRET']
+        for env_name in ('DISCOGS_CONSUMER_SECRET', 'DISCOGS_SECRET'):
+            if os.environ.get(env_name):
+                self.discogs.consumer_secret = os.environ[env_name]
+                loaded = True
+                break
+        
+        for env_name in ('DISCOGS_USER_TOKEN', 'DISCOGS_TOKEN'):
+            if os.environ.get(env_name):
+                self.discogs.user_token = os.environ[env_name]
+                loaded = True
+                break
+
+        if os.environ.get('DISCOGS_USERNAME'):
+            self.discogs.username = os.environ['DISCOGS_USERNAME']
             loaded = True
         
         # Camera configuration
@@ -146,7 +188,7 @@ class ConfigManager:
         if loaded:
             logger.info("Configuration loaded from environment variables")
         else:
-            logger.warning("No configuration found, using defaults")
+            logger.debug("No environment overrides found")
         
         return True  # Always return True to allow app to start with defaults
     
@@ -179,6 +221,33 @@ class ConfigManager:
         for key, value in config_dict.items():
             if hasattr(self.ui, key):
                 setattr(self.ui, key, value)
+    
+    def _update_screensaver_config(self, config_dict: Dict[str, Any]):
+        """Update screensaver configuration from dictionary."""
+        for key, value in config_dict.items():
+            if hasattr(self.screensaver, key):
+                setattr(self.screensaver, key, value)
+    
+    def _update_audio_config(self, config_dict: Dict[str, Any]):
+        """Update audio configuration from dictionary."""
+        for key, value in config_dict.items():
+            if hasattr(self.audio, key):
+                setattr(self.audio, key, value)
+    
+    def to_runtime_dict(self) -> Dict[str, Any]:
+        """
+        Full configuration (including unmasked credentials) used at runtime by the UI.
+        Do not log this dictionary.
+        """
+        return {
+            'camera': dict(self.camera.__dict__),
+            'model': dict(self.model.__dict__),
+            'database': dict(self.database.__dict__),
+            'discogs': dict(self.discogs.__dict__),
+            'screensaver': dict(self.screensaver.__dict__),
+            'audio': dict(self.audio.__dict__),
+            'ui': dict(self.ui.__dict__),
+        }
     
     def validate_config(self) -> bool:
         """
@@ -220,8 +289,10 @@ class ConfigManager:
             'camera': self.camera.__dict__,
             'model': self.model.__dict__,
             'database': self.database.__dict__,
-            'discogs': {k: v if k not in ['consumer_key', 'consumer_secret'] else '***' 
+            'discogs': {k: v if k not in ['consumer_key', 'consumer_secret', 'user_token'] else '***' 
                        for k, v in self.discogs.__dict__.items()},
+            'screensaver': self.screensaver.__dict__,
+            'audio': self.audio.__dict__,
             'ui': self.ui.__dict__
         }
     

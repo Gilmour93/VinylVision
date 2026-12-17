@@ -4,7 +4,8 @@ import tkinter as tk
 from PIL import Image, ImageTk, ImageFilter, ImageEnhance, ImageDraw, ImageFont
 from loguru import logger
 from typing import Optional, Callable, Dict, Any, List
-from ui.theme import Colors, Fonts
+from ui.theme import Fonts
+from utils.paths import COVERS_DIR
 
 
 class ScreensaverOverlay:
@@ -41,7 +42,7 @@ class ScreensaverOverlay:
     def _load_local_collection(self):
         """Loads album metadata from database and maps them to local cover files."""
         self.collection_items.clear()
-        covers_dir = os.path.join("data", "covers")
+        covers_dir = str(COVERS_DIR)
 
         db = getattr(self.pipeline, 'database', None) or getattr(self.pipeline, 'db', None)
         loaded_ids = set()
@@ -132,10 +133,16 @@ class ScreensaverOverlay:
 
         self.overlay_frame.bind("<Button-1>", self._handle_wake)
         self.canvas.bind("<Button-1>", self._handle_wake)
-        self.root.bind("<Key>", self._handle_wake)
+        # Note: keyboard wake-up is handled by the main window (kiosk_window),
+        # which calls wake(). Binding "<Key>" here would overwrite the kiosk binding
+        # and would never be removed.
 
         self._trigger_next_slide()
         logger.info("🌙 [Screensaver] Standby activated with smooth cross-fade.")
+
+    def wake(self):
+        """Dismiss the screensaver (if active) and notify the caller."""
+        self._handle_wake()
 
     def _handle_wake(self, event=None):
         """Dismisses screensaver on manual input."""
@@ -170,18 +177,18 @@ class ScreensaverOverlay:
     def _generate_slide_image(self, item: Optional[Dict[str, Any]], w: int, h: int) -> Image.Image:
         """Composes a complete RGB frame: ambient blur background, high-res cover and crisp metadata."""
         if not item or not os.path.exists(item.get("cover_path", "")):
-            # Fallback frame scuro minimale
+            # Minimal dark fallback frame
             return Image.new("RGB", (w, h), (10, 10, 12))
 
         try:
             raw_img = Image.open(item["cover_path"]).convert("RGB")
 
-            # 1. Sfondo ambient sfocato e scurito
+            # 1. Blurred and darkened ambient background
             bg_img = raw_img.resize((w, h), Image.Resampling.BILINEAR)
             bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=30))
             bg_img = ImageEnhance.Brightness(bg_img).enhance(0.28)
 
-            # 2. Copertina frontale calibrata (420px)
+            # 2. Calibrated front cover (420px)
             cover_size = min(int(h * 0.74), int(w * 0.50), 420)
             fg_img = raw_img.resize((cover_size, cover_size), Image.Resampling.LANCZOS)
             
@@ -189,19 +196,19 @@ class ScreensaverOverlay:
             cx = w // 2
             cy = top_margin + (cover_size // 2)
             
-            # Incolla la copertina sullo sfondo
+            # Paste the cover onto the background
             paste_x = cx - (cover_size // 2)
             paste_y = top_margin
             bg_img.paste(fg_img, (paste_x, paste_y))
 
-            # 3. Disegna testo direttamente sull'immagine per dissolvere tutto insieme
+            # 3. Draw text directly onto the image so everything cross-fades together
             draw = ImageDraw.Draw(bg_img)
             
             title = item.get("title", "")
             artist = item.get("artist", "")
             year = item.get("year", "")
             
-            # Caricamento font di sistema con fallback robusto
+            # Load system fonts with robust fallback
             try:
                 font_title = Fonts.get_pil_font(Fonts.SCREENSAVER_TITLE)
                 font_sub = Fonts.get_pil_font(Fonts.SCREENSAVER_ARTIST)
@@ -245,12 +252,12 @@ class ScreensaverOverlay:
         next_slide = self._generate_slide_image(item, w, h)
 
         if self._current_pil_slide is None:
-            # Primo avvio immediato
+            # Immediate first display
             self._current_pil_slide = next_slide
             self._render_pil_to_canvas(next_slide)
             self._after_id = self.root.after(self.interval_ms, self._trigger_next_slide)
         else:
-            # Avvia la sequenza di cross-fade
+            # Start cross-fade sequence
             self._target_pil_slide = next_slide
             self._fade_step = 0
             self._animate_cross_fade()
@@ -263,15 +270,15 @@ class ScreensaverOverlay:
         self._fade_step += 1
         alpha = self._fade_step / float(self._total_fade_steps)
 
-        # Esegue la dissolvenza incrociata matematica
+        # Perform mathematical alpha cross-fade
         blended = Image.blend(self._current_pil_slide, self._target_pil_slide, alpha)
         self._render_pil_to_canvas(blended)
 
         if self._fade_step < self._total_fade_steps:
-            # 35ms per frame = ~400ms di transizione morbida e fluida
+            # 35ms per frame = ~400ms smooth transition
             self._fade_after_id = self.root.after(35, self._animate_cross_fade)
         else:
-            # Transizione completata: assegna la nuova slide come corrente
+            # Transition complete: promote the new slide to current
             self._current_pil_slide = self._target_pil_slide
             self._target_pil_slide = None
             self._after_id = self.root.after(self.interval_ms, self._trigger_next_slide)
